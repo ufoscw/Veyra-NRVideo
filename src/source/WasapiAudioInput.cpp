@@ -64,6 +64,7 @@ struct WasapiAudioInput::Impl {
     // Bitstream: the card inputs to try, in order, until one carries the IEC stream.
     std::vector<std::wstring> candidates;std::vector<bool> exclusiveRefused;size_t current=0,tried=1;
     std::function<bool()> carrierExpected;bool carrierFound=false,disabledSeen=false;std::wstring notice;
+    AverMediaAudioCarrier::BurstCallback burstTap; // receiver passthrough, may be empty
     static constexpr HRESULT kNextEndpoint=HRESULT_FROM_WIN32(ERROR_RETRY);
     void setNotice(const wchar_t* text){std::lock_guard lock(mutex);notice=text?text:L"";}
     HRESULT activate(IMMDevice* device,ComPtr<IAudioClient>& client){
@@ -172,7 +173,7 @@ struct WasapiAudioInput::Impl {
         std::vector<int16_t> words;uint64_t offGrid=0,offGridReported=0;double expectedSince=0;
         if(carrier){
             decoded=std::make_unique<DecodedCarrierFeed>(session.get(),"wasapi-input");
-            router=std::make_unique<PcmCarrierRouter>(raw->nSamplesPerSec,[feed=decoded.get()](const VendorPcmBlock& block){return feed->push(block,hostMs());});
+            router=std::make_unique<PcmCarrierRouter>(raw->nSamplesPerSec,[feed=decoded.get()](const VendorPcmBlock& block){return feed->push(block,hostMs());},burstTap);
         }
         hr=client->Start();if(!checked(hr,"Start capture"))return hr;
         struct StopClient {IAudioClient* client;~StopClient(){checked(client->Stop(),"Stop capture");}} stopClient{client.Get()};
@@ -276,6 +277,9 @@ bool WasapiAudioInput::configureBitstream(std::vector<std::wstring> endpoints,st
     if(p_->worker.joinable()||endpoints.empty())return false;
     auto& p=*p_;p.id=endpoints.front();p.candidates=std::move(endpoints);p.exclusiveRefused.assign(p.candidates.size(),false);
     p.current=0;p.tried=1;p.carrierFound=false;p.carrierExpected=std::move(carrierExpected);p.virtualSpeaker=false;p.bitstream=true;return true;
+}
+void WasapiAudioInput::setBurstTap(AverMediaAudioCarrier::BurstCallback tap){
+    if(!p_->worker.joinable())p_->burstTap=std::move(tap);
 }
 bool WasapiAudioInput::start(){
     if(p_->worker.joinable()||p_->id.empty())return false;

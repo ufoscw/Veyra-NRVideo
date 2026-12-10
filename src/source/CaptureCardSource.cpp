@@ -2450,13 +2450,15 @@ bool CaptureCardSource::configureDevice(const SourceOpenDesc& desc) {
         if(!p.dolbyArm->start(*dolby))p.dolbyArm.reset();
         auto* arm=p.dolbyArm.get();
         p.wasapi=std::make_unique<WasapiAudioInput>();
+        // Same receiver passthrough as the vendor-graph and DirectShow carriers.
+        p.wasapi->setBurstTap(p.hdmiTap());
         p.wasapi->configureBitstream(avermedia::candidateEndpoints(*dolby),[arm]{
             if(!arm)return false;
             const auto s=arm->status();return s.armed&&s.chipFormat==avermedia::kChipFormatNonPcm;
         });
         std::string inputs;
         for(const auto& e:dolby->endpoints)inputs+=std::format("{}\"{}\"{}",inputs.empty()?"":", ",narrowForLog(e.name),e.enabled?"":" (disabled)");
-        log::info("capture-audio-dolby",std::format("binding=wasapi-carrier inputs=[{}] serial={} armMonitor={}",inputs,narrowForLog(dolby->serial),p.dolbyArm?1:0));
+        log::info("capture-audio-dolby",std::format("binding=wasapi-carrier inputs=[{}] serial={} armMonitor={} hdmiPassthrough={}",inputs,narrowForLog(dolby->serial),p.dolbyArm?1:0,p.hdmiBitstream?1:0));
     }else if(captureAudioIsWasapi(audio)){
         p.wasapi=std::make_unique<WasapiAudioInput>();
         if(!p.wasapi->configure(selection.audioPath,selection.audio==kCaptureAudioVirtualSpeaker)){p.wasapi.reset();p.audioError=L"WASAPI 音频端点ID无效；视频继续运行";}

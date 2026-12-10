@@ -2,6 +2,7 @@
 #include "veyra/sink/CaptureAudioSession.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <span>
@@ -75,6 +76,9 @@ public:
     // Dolby/DTS carried in 16-bit stereo, decoded. Tries the endpoints in order
     // while carrierExpected() says the source sends a bitstream that has not arrived.
     bool configureBitstream(std::vector<std::wstring> endpoints, std::function<bool()> carrierExpected);
+    // Receiver passthrough: every IEC 61937 burst found on the carrier input is
+    // also handed to this tap unchanged (rate 0 = reset). Set before start().
+    void setBurstTap(std::function<void(uint16_t,uint16_t,unsigned,std::span<const uint8_t>)> tap);
     bool start();void stop();
     void setGain(float);void setSync(unsigned,int);
     void videoPresented(double hostAxisPtsMs,int64_t host100ns,std::optional<int64_t> arrival100ns={});
