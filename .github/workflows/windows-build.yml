@@ -181,6 +181,15 @@ jobs:
           }
           Copy-Item C:\v\installed\x64-windows\bin\*.dll $stage
           Copy-Item C:\dovi\bin\*.dll $stage
+          # OpenSSL is found by find_package on the runner image, not built by vcpkg:
+          # ship the libcrypto/libssl DLLs it was linked against.
+          $sslInc = (Select-String -Path C:\b\CMakeCache.txt -Pattern '^OPENSSL_INCLUDE_DIR:[A-Z]+=(.+)$').Matches[0].Groups[1].Value
+          $sslRoot = Split-Path $sslInc
+          Write-Host "OpenSSL root: $sslRoot"
+          $sslDlls = @(Get-ChildItem $sslRoot -Recurse -File -Include 'libcrypto-3-x64.dll', 'libssl-3-x64.dll' -ErrorAction SilentlyContinue |
+            Group-Object Name | ForEach-Object { $_.Group[0] })
+          if ($sslDlls.Count -lt 2) { throw "OpenSSL runtime DLLs not found under $sslRoot" }
+          $sslDlls | ForEach-Object { Write-Host "  $($_.FullName)"; Copy-Item $_.FullName $stage }
           $savedPath = $env:PATH
           try {
             $env:PATH = "$env:QT_ROOT_DIR\bin;$env:SystemRoot\System32;$env:SystemRoot"
@@ -205,6 +214,27 @@ jobs:
             }
           }
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $stage
+          # Every load-time import of the exe and its DLLs must ship in the stage or be a
+          # Windows system DLL; a gap shows up here instead of on a user's machine.
+          $missing = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          foreach ($bin in @(Get-Item "$stage\veyra_qml_ui.exe") + @(Get-ChildItem $stage -Filter *.dll)) {
+            $imports = & dumpbin /nologo /dependents $bin.FullName
+            $inList = $false
+            foreach ($line in $imports) {
+              if ($line -match 'has the following dependencies') { $inList = $true; continue }
+              if ($line -match 'delay load dependencies|^\s*Summary') { $inList = $false; continue }
+              if ($inList -and $line -match '^\s+(\S+\.dll)\s*$') {
+                $dll = $Matches[1]
+                if ($dll -match '^(api|ext)-ms-') { continue }
+                if (Test-Path -LiteralPath (Join-Path $stage $dll)) { continue }
+                if (Test-Path -LiteralPath (Join-Path "$env:SystemRoot\System32" $dll)) { continue }
+                [void]$missing.Add("$dll (needed by $($bin.Name))")
+              }
+            }
+          }
+          if ($missing.Count) {
+            $missing | ForEach-Object { Write-Host "::warning::Missing runtime DLL: $_" }
+          } else { Write-Host 'All load-time DLL imports resolved.' }
           foreach ($f in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README_EN.md') { Copy-Item $f $stage }
           @'
           Veyra Windows CI build for development testing.
