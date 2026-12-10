@@ -1010,6 +1010,7 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
     src/source/AverMediaAudioSwitch.cpp
     src/source/AverMediaVendorAudio.cpp
     src/source/AverMediaAudioCarrier.cpp
+    src/source/AverMediaDolby.cpp
     src/source/CaptureCompressedDecoder.cpp
     src/source/WasapiAudioInput.cpp
     src/source/MagewellCapture.cpp

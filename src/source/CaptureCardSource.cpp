@@ -21,6 +21,7 @@
 #include "veyra/source/CaptureCompressedDecoder.h"
 #include "veyra/source/AverMediaAudioSwitch.h"
 #include "veyra/source/AverMediaVendorAudio.h"
+#include "veyra/source/AverMediaDolby.h"
 #include "veyra/source/CaptureAudioDeliveryPolicy.h"
 #include "veyra/source/ElgatoHdrControl.h"
 #include "veyra/pipeline/ColorMetadata.h"
@@ -1061,6 +1062,8 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
     std::atomic<bool> pictureCompare{false}, retainFirstUnread{false};
     pipeline::PictureReference pictureReference{1};
     std::unique_ptr<WasapiAudioInput> wasapi;
+    // AVerMedia Dolby 5.1 over the card's IEC 61937 carrier input (ported from FrameDoubler 3.1.4).
+    std::unique_ptr<avermedia::NonPcmArm> dolbyArm;
     std::unique_ptr<decklink::Capture> decklink;
     std::wstring audioError;
     AudioInputRecovery audioRecovery;
@@ -2056,6 +2059,11 @@ void CaptureCardSource::videoReset(bool resetAudio){if(p_->wasapi)p_->wasapi->vi
 void CaptureCardSource::setAudioSync(unsigned mode,int offset){if(p_->wasapi)p_->wasapi->setSync(mode,offset);else if(p_->audioSession)p_->audioSession->setSync(mode,offset);}
 sink::CaptureAudioState CaptureCardSource::audioState()const{
     auto state=p_->wasapi?p_->wasapi->snapshot():p_->audioSession?p_->audioSession->snapshot():sink::CaptureAudioState{};
+    if(p_->dolbyArm){
+        const auto arm=p_->dolbyArm->status();
+        state.sourceAudioFormat=arm.chipFormat;state.passthroughArmed=arm.armed;
+        if(state.notice.empty()&&!arm.error.empty())state.notice=L"캡처 카드의 다중 채널 기능에 연결하지 못했습니다. 펌웨어와 Assist Central Pro를 확인해 주세요";
+    }
     if(p_->vendorAudio){const auto vendor=p_->vendorAudio->state();
         if(!vendor.error.empty())state.error=vendor.error;
         else if(vendor.starting&&!state.inputBlocks)state.error=L"AVerMedia audio graph is initializing; waiting for actual audio samples";
@@ -2424,7 +2432,32 @@ bool CaptureCardSource::configureDevice(const SourceOpenDesc& desc) {
     if(p.info.color.isHdrPath())log::info("capture-color",std::format("HDR input transfer={} matrix={} assumed={} primaries={} assumed={}",int(p.info.color.transfer),int(p.info.color.matrix),p.info.color.matrixAssumed,int(p.info.color.primaries),p.info.color.primariesAssumed));
     p.nominalDuration100ns=p.layout.duration;
     log::info("capture-color",std::format("format={} stride={} rowBytes={} bytes={} bottomUp={} matrix={} assumed={} range={} assumed={} workingTransfer={} assumed={} (explicit transfer contract)",int(p.layout.format),p.layout.stride,p.layout.rowBytes,p.layout.sampleBytes,p.layout.bottomUp,int(p.info.color.matrix),p.info.color.matrixAssumed,int(p.info.color.range),p.info.color.rangeAssumed,int(p.info.color.transfer),p.info.color.transferAssumed));
-    if(captureAudioIsWasapi(audio)){
+    // AVerMedia multichannel cards: the card's carrier input replaces its own PCM input.
+    std::optional<avermedia::DolbyCard> dolby;const avermedia::RtkApi* rtk=nullptr;
+    if(audio!=kCaptureAudioDisabled&&!selection.audioChannels&&p.audioIngressMode!=1&&!GetEnvironmentVariableW(L"VEYRA_TEST_NO_CARRIER_INPUT",nullptr,0)){
+        dolby=avermedia::findDolbyCard(selection.videoPath);
+        if(dolby&&audio!=kCaptureAudioFromVideoDevice&&!avermedia::ownsAudioInput(*dolby,selection.audioPath)){
+            log::info("capture-audio-dolby","selected audio input belongs to another device; Dolby endpoint not used");dolby.reset();
+        }
+        if(dolby){
+            std::string error;const auto folder=avermedia::locateRealtekSdk();
+            rtk=folder.empty()?nullptr:avermedia::loadRealtekSdk(folder,error);
+            if(!rtk){log::warn("capture-audio-dolby",folder.empty()?std::string("Realtek SDK not found (install Assist Central Pro); keeping the selected input"):"Realtek SDK unusable: "+error);dolby.reset();}
+        }
+    }
+    if(dolby){
+        p.dolbyArm=std::make_unique<avermedia::NonPcmArm>(*rtk);
+        if(!p.dolbyArm->start(*dolby))p.dolbyArm.reset();
+        auto* arm=p.dolbyArm.get();
+        p.wasapi=std::make_unique<WasapiAudioInput>();
+        p.wasapi->configureBitstream(avermedia::candidateEndpoints(*dolby),[arm]{
+            if(!arm)return false;
+            const auto s=arm->status();return s.armed&&s.chipFormat==avermedia::kChipFormatNonPcm;
+        });
+        std::string inputs;
+        for(const auto& e:dolby->endpoints)inputs+=std::format("{}\"{}\"{}",inputs.empty()?"":", ",narrowForLog(e.name),e.enabled?"":" (disabled)");
+        log::info("capture-audio-dolby",std::format("binding=wasapi-carrier inputs=[{}] serial={} armMonitor={}",inputs,narrowForLog(dolby->serial),p.dolbyArm?1:0));
+    }else if(captureAudioIsWasapi(audio)){
         p.wasapi=std::make_unique<WasapiAudioInput>();
         if(!p.wasapi->configure(selection.audioPath,selection.audio==kCaptureAudioVirtualSpeaker)){p.wasapi.reset();p.audioError=L"WASAPI 音频端点ID无效；视频继续运行";}
         log::info("capture-audio",selection.audio==kCaptureAudioVirtualSpeaker ? "binding=virtual-speaker loopback=1 explicitEndpoint=1" : "binding=wasapi shared=1 explicitEndpoint=1 videoClock=ingress-host-estimate");
@@ -3541,6 +3574,7 @@ void CaptureCardSource::closeGraph(bool stopped)noexcept{
     if(p.grab){const HRESULT hr=p.grab->SetCallback(nullptr,0);if(FAILED(hr))log::error("capture-close",std::format("detach callback hr=0x{:08X}",uint32_t(hr)));}
     p.magewellDelivering=false;p.magewellDeferredGraph=false;
     if(p.wasapi)p.wasapi->stop();p.wasapi.reset();
+    if(p.dolbyArm){p.dolbyArm->stop();p.dolbyArm.reset();}
     p.elgatoHdr.reset();
     if(p.vendorDelivering)p.vendorDelivering->store(false);
     if(p.vendorAudio){p.vendorAudio->stop();p.vendorAudio.reset();}p.vendorDelivering.reset();

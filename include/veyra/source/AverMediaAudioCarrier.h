@@ -1,11 +1,14 @@
 #pragma once
 #include "veyra/source/AverMediaVendorProtocol.h"
 #include "veyra/sink/BitstreamAudio.h"
+#include "veyra/source/CaptureAudioClock.h"
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
+namespace veyra::sink { class CaptureAudioSession; }
 namespace veyra::source {
 struct VendorPcmBlock {
     const float* samples=nullptr;
@@ -75,13 +78,31 @@ public:
     Result feed(std::span<const uint8_t>,double now);
     bool decoding()const{return decoding_;}
     uint64_t falseStarts()const{return falseStarts_;}
+    // Bursts that were found but could not be decoded (an altered carrier).
+    uint64_t carrierFailures()const{return carrierFailures_;}
     const VendorCarrierState& state()const{return carrier_.state();}
 private:
     AverMediaAudioCarrier carrier_;
     avermedia::SampleInfo info_{};
     double compressedSince_=-1;
     double rejectedCarrierUntil_=-1;
-    uint64_t burstsAtEntry_=0,falseStarts_=0;
+    uint64_t burstsAtEntry_=0,falseStarts_=0,carrierFailures_=0;
     bool decoding_=false;
+};
+// Plays decoded carrier blocks through a capture session, reconfiguring it
+// whenever the decoded layout changes. reset() after the session returns to PCM.
+class DecodedCarrierFeed {
+public:
+    DecodedCarrierFeed(sink::CaptureAudioSession* session,const char* tag,std::wstring excludedEndpoint={})
+        :session_(session),tag_(tag),excluded_(std::move(excludedEndpoint)){}
+    bool push(const VendorPcmBlock& block,double arrivalMs);
+    void reset(){channels_=0;rate_=0;mask_=0;}
+private:
+    sink::CaptureAudioSession* session_;
+    const char* tag_;
+    std::wstring excluded_;
+    unsigned channels_=0;uint32_t rate_=0,mask_=0;
+    uint64_t rejected_=0;
+    CaptureAudioClock clock_;
 };
 } // namespace veyra::source

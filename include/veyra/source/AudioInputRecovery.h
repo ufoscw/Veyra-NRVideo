@@ -10,6 +10,8 @@ class AudioInputRecovery {
     uint64_t blocks_=0,progressAt_=0,retryAt_=0;unsigned attempts_=0;bool disabled_=false;
 public:
     void reset(uint64_t now){blocks_=0;progressAt_=now;retryAt_=0;attempts_=0;disabled_=false;}
+    // The input is absent: wait without touching the running graph.
+    void defer(uint64_t now,uint64_t ms){retryAt_=now+ms;}
     void disable(){disabled_=true;}
     bool disabled()const{return disabled_;}
     bool exhausted()const{return attempts_>=kMaxAttempts;}
